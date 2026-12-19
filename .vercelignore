@@ -23,3 +23,8 @@ __pycache__/
 *.py[cod]
 .venv/
 *.log
+tests/
+scripts/
+docs/
+backups/
+.github/
