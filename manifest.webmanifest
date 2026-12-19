@@ -1,0 +1,9 @@
+{
+  "name": "AFYACORE Connected Healthcare",
+  "short_name": "AFYACORE",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f5f8fa",
+  "theme_color": "#062845",
+  "icons": [{"src":"/assets/afyacore-mark.svg","sizes":"any","type":"image/svg+xml","purpose":"any maskable"}]
+}

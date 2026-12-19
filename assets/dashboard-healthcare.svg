@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" fill="none">
+ <defs>
+  <linearGradient id="wash" x1="260" y1="230" x2="1180" y2="40" gradientUnits="userSpaceOnUse"><stop stop-color="#EAF7FF" stop-opacity="0"/><stop offset=".46" stop-color="#C7ECFF"/><stop offset="1" stop-color="#53C6E3"/></linearGradient>
+  <linearGradient id="orb" x1="826" y1="35" x2="1120" y2="300" gradientUnits="userSpaceOnUse"><stop stop-color="#28C3DE"/><stop offset="1" stop-color="#087FAE"/></linearGradient>
+  <linearGradient id="tube" x1="736" y1="120" x2="990" y2="275" gradientUnits="userSpaceOnUse"><stop stop-color="#F7FDFF"/><stop offset="1" stop-color="#B9D9E7"/></linearGradient>
+  <filter id="shadow" x="748" y="28" width="402" height="310" color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse"><feGaussianBlur stdDeviation="12"/></filter>
+ </defs>
+ <path d="M280 266C436 92 604 81 757 154c139 67 247 21 443-79v245H280z" fill="url(#wash)"/>
+ <circle cx="976" cy="175" r="156" fill="url(#orb)" fill-opacity=".2"/>
+ <circle cx="1081" cy="83" r="88" fill="#16A9D1" fill-opacity=".52"/>
+ <path d="M832 68c0-19 15-34 34-34s34 15 34 34v53c0 31 24 56 55 56s55-25 55-56V98" stroke="url(#tube)" stroke-width="16" stroke-linecap="round"/>
+ <path d="M832 68c0-19 15-34 34-34s34 15 34 34v53c0 31 24 56 55 56s55-25 55-56V98" stroke="#EDF9FC" stroke-width="8" stroke-linecap="round"/>
+ <circle cx="1010" cy="94" r="16" fill="#DDF5FA" stroke="#83C6D7" stroke-width="5"/>
+ <path d="M770 235c-40-28-42-76-6-103 28-21 65-12 83 13 19-25 55-34 83-13 36 27 34 75-6 103l-77 54z" fill="#0E91B9" fill-opacity=".87"/>
+ <path d="M838 161h18v26h26v18h-26v26h-18v-26h-26v-18h26z" fill="white"/>
+ <path d="M682 256c25-21 53-19 71 0 18 19 17 42 0 59-15 15-35 20-60 20" stroke="#168AB7" stroke-width="9" stroke-linecap="round"/>
+ <circle cx="693" cy="250" r="14" fill="#F8FDFF" stroke="#168AB7" stroke-width="8"/>
+ <path d="M104 268c184-92 338-132 506-109" stroke="#fff" stroke-opacity=".72" stroke-width="2"/>
+ <circle cx="680" cy="255" r="28" fill="#087FAE" fill-opacity=".18" filter="url(#shadow)"/>
+</svg>

@@ -1,0 +1,25 @@
+﻿# Secrets and local config
+.env
+.env.*
+.vscode
+
+# Archives and backups
+*.rar
+*.zip
+_backup_*
+
+# Docker / self-hosting only
+docker
+docker-compose*.yml
+Dockerfile
+.dockerignore
+Caddyfile
+setup.ps1
+
+# Build and tool output
+.git/
+node_modules/
+__pycache__/
+*.py[cod]
+.venv/
+*.log

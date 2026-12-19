@@ -1,0 +1,86 @@
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: afya_core
+      POSTGRES_USER: afya_admin
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      AFYA_DB_APP_PASSWORD: ${AFYA_DB_APP_PASSWORD:?Set AFYA_DB_APP_PASSWORD in .env}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./docker/postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U afya_admin -d afya_core"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks: [internal]
+
+  app:
+    build: .
+    restart: unless-stopped
+    environment:
+      PORT: "8000"
+      AFYA_WEB_THREADS: "8"
+      AFYA_TIMEZONE: ${AFYA_TIMEZONE:-Africa/Nairobi}
+      AFYA_SECRET_KEY: ${AFYA_SECRET_KEY:?Set AFYA_SECRET_KEY in .env}
+      AFYA_COOKIE_SECURE: "true"
+      AFYA_BOOTSTRAP_FACILITY_CODE: ${AFYA_BOOTSTRAP_FACILITY_CODE:-}
+      AFYA_BOOTSTRAP_FACILITY_NAME: ${AFYA_BOOTSTRAP_FACILITY_NAME:-}
+      AFYA_BOOTSTRAP_EMAIL: ${AFYA_BOOTSTRAP_EMAIL:-}
+      AFYA_BOOTSTRAP_ADMIN_NAME: ${AFYA_BOOTSTRAP_ADMIN_NAME:-Facility administrator}
+      AFYA_BOOTSTRAP_PASSWORD: ${AFYA_BOOTSTRAP_PASSWORD:-}
+      AFYA_DB_APP_PASSWORD: ${AFYA_DB_APP_PASSWORD:?Set AFYA_DB_APP_PASSWORD in .env}
+      DATABASE_URL: postgresql://afya_app:${AFYA_DB_APP_PASSWORD}@db:5432/afya_core
+      MPESA_ENV: ${MPESA_ENV:-sandbox}
+      MPESA_CONSUMER_KEY: ${MPESA_CONSUMER_KEY:-}
+      MPESA_CONSUMER_SECRET: ${MPESA_CONSUMER_SECRET:-}
+      MPESA_SHORTCODE: ${MPESA_SHORTCODE:-}
+      MPESA_PASSKEY: ${MPESA_PASSKEY:-}
+      MPESA_CALLBACK_URL: ${MPESA_CALLBACK_URL:-}
+      SMS_PROVIDER: ${SMS_PROVIDER:-stub}
+      AT_USERNAME: ${AT_USERNAME:-}
+      AT_API_KEY: ${AT_API_KEY:-}
+      AT_SENDER_ID: ${AT_SENDER_ID:-}
+      AFYA_SECRETS_KEY: ${AFYA_SECRETS_KEY:-}
+    depends_on:
+      db:
+        condition: service_healthy
+    expose: ["8000"]
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt: [no-new-privileges:true]
+    networks: [internal]
+
+  proxy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:2019/config/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    environment:
+      AFYA_PUBLIC_DOMAIN: ${AFYA_PUBLIC_DOMAIN:?Set AFYA_PUBLIC_DOMAIN in .env}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on: [app]
+    networks: [internal]
+
+volumes:
+  postgres_data:
+  caddy_data:
+  caddy_config:
+
+networks:
+  internal:
+    driver: bridge

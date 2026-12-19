@@ -1,0 +1,6 @@
+services:
+  app:
+    environment:
+      AFYA_DEMO_CONTENT: ${AFYA_DEMO_CONTENT:-true}
+    ports:
+      - "127.0.0.1:8000:8000"

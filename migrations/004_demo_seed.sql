@@ -1,0 +1,4 @@
+CREATE TABLE IF NOT EXISTS demo_seed_runs (
+  facility_id UUID PRIMARY KEY REFERENCES facilities(id) ON DELETE CASCADE,
+  seeded_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
