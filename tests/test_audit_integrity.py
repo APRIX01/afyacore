@@ -47,3 +47,18 @@ def test_chain_detects_a_change_made_around_the_rules():
 def test_staff_without_admin_rights_cannot_verify():
     nurse = Client()
     assert nurse.call("GET", "/api/audit/verify")[0] == 401
+
+
+def test_receipt_for_paid_invoice_only():
+    admin = admin_session()
+    status, created = admin.call("POST", "/api/patients", {"first_name": "Amina", "last_name": "Otieno", "sex": "Female"})
+    assert status == 201, created
+    pid = created["patient"]["id"]
+    _, pending = admin.call("POST", "/api/invoices", {"patient_id": pid, "description": "Consultation", "amount": 1500})
+    inv = pending["invoice"]["id"]
+    assert admin.call("GET", "/api/invoices/" + inv + "/receipt")[0] == 409
+    assert admin.call("POST", "/api/invoices/" + inv + "/payment", {"method": "Cash"})[0] == 200
+    status, receipt = admin.call("GET", "/api/invoices/" + inv + "/receipt")
+    assert status == 200 and receipt["paid"] == 1500 and receipt["balance"] == 0
+    assert receipt["patient"]["name"] == "Amina Otieno" and receipt["receiptNumber"].startswith("RCT-")
+    assert receipt["method"] == "Cash"

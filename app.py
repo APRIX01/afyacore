@@ -2523,6 +2523,31 @@ def endpoint(conn, auth, environ, method, path, data):
         audit(conn,auth,environ,"invoice_created","invoice",row["id"],{"amount_kes":amount})
         return {"invoice":map_invoice(row)},201
 
+    if len(parts)==4 and parts[:2]==["api","invoices"] and parts[3]=="receipt" and method=="GET":
+        require_permission(auth,"billing.read")
+        inv=conn.execute(
+            """SELECT i.id,i.description,i.amount_kes,i.amount_paid_kes,i.status,i.method,i.paid_at,i.created_at,
+                      p.patient_number,p.first_name,p.last_name
+               FROM invoices i JOIN patients p ON p.id=i.patient_id AND p.facility_id=i.facility_id
+               WHERE i.facility_id=%s AND i.id=%s""",(facility_id,parts[2])).fetchone()
+        if not inv: raise HttpError(404,"Invoice not found.")
+        mpesa=conn.execute(
+            """SELECT mpesa_receipt,amount_paid_kes,completed_at FROM mpesa_payments
+               WHERE facility_id=%s AND invoice_id=%s AND status='Paid' ORDER BY completed_at""",(facility_id,inv["id"])).fetchall()
+        total=int(inv["amount_kes"])
+        paid=total if inv["status"]=="Paid" else int(inv["amount_paid_kes"] or 0)
+        if paid<=0: raise HttpError(409,"A receipt can be printed once a payment is recorded.")
+        audit(conn,auth,environ,"receipt_printed","invoice",inv["id"])
+        return {"receiptNumber":"RCT-"+str(inv["id"]).replace("-","")[:10].upper(),
+                "facility":{"name":auth["facility_name"],"code":auth["facility_code"]},
+                "patient":{"number":inv["patient_number"],"name":(inv["first_name"]+" "+inv["last_name"]).strip()},
+                "description":inv["description"],"amount":total,"paid":paid,"balance":max(0,total-paid),
+                "status":inv["status"],"method":inv["method"] or ("M-Pesa" if mpesa else ""),
+                "invoiceDate":inv["created_at"].astimezone(TZ).isoformat(),
+                "paidAt":(inv["paid_at"] or (mpesa[-1]["completed_at"] if mpesa else None) or now_local()).astimezone(TZ).isoformat(),
+                "mpesaReceipts":[m["mpesa_receipt"] for m in mpesa if m["mpesa_receipt"]],
+                "issuedBy":auth["full_name"],"printedAt":now_local().isoformat()}
+
     if len(parts)==4 and parts[:2]==["api","invoices"] and parts[3]=="payment" and method=="POST":
         require_permission(auth,"billing.write")
         row=conn.execute("SELECT id,status FROM invoices WHERE facility_id=%s AND id=%s FOR UPDATE",(facility_id,parts[2])).fetchone()

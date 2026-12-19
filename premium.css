@@ -581,3 +581,20 @@ html[data-theme=dark] .mode-pill.stub{color:#ffcf7a}
 .audit-integrity.ok{border-color:color-mix(in srgb,var(--p-green,#16a34a) 40%,transparent);background:color-mix(in srgb,var(--p-green,#16a34a) 8%,transparent)}
 .audit-integrity.bad{border-color:color-mix(in srgb,var(--p-red) 45%,transparent);background:color-mix(in srgb,var(--p-red) 9%,transparent);color:var(--p-red);font-weight:600}
 .audit-integrity .button{white-space:nowrap;flex:none}
+
+/* Patient payment receipt: shown only when printing (80 mm thermal or A4) */
+#printRoot{display:none}
+@media print{
+ body.printing-receipt .app-shell,body.printing-receipt .toast-region,body.printing-receipt #modalRoot,body.printing-receipt #paletteRoot,body.printing-receipt .sidebar-scrim{display:none!important}
+ body.printing-receipt #printRoot{display:block}
+ body.printing-receipt{background:#fff!important}
+ .receipt{width:72mm;margin:0 auto;font:11px/1.45 Montserrat,Arial,sans-serif;color:#000}
+ .receipt header{display:flex;gap:8px;align-items:center;border-bottom:1px dashed #000;padding-bottom:6px;margin-bottom:6px}
+ .receipt header img{width:28px;height:28px}
+ .receipt h1{font-size:13px;margin:0}.receipt h2{font-size:12px;text-transform:uppercase;letter-spacing:.08em;margin:4px 0 6px;text-align:center}
+ .receipt small{font-size:9.5px}
+ .rc-line,.rc-item{display:flex;justify-content:space-between;gap:10px;padding:2px 0}
+ .rc-line span{color:#333}.rc-line b{text-align:right}
+ .rc-item{border-top:1px dashed #000;border-bottom:1px dashed #000;margin:6px 0;padding:6px 0;font-weight:600}
+ .receipt footer{margin-top:8px;padding-top:6px;border-top:1px dashed #000;font-size:9px;text-align:center;color:#333}
+}

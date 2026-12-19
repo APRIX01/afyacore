@@ -271,7 +271,7 @@
   function billingPage(){
     const list=db.invoices.filter(i=>(patient(i.patientId).name+' '+i.id+' '+i.description).toLowerCase().includes(query.toLowerCase()));
     const paid=list.filter(i=>i.status==='Paid').reduce((s,i)=>s+i.amount,0),due=list.filter(i=>i.status==='Pending').reduce((s,i)=>s+i.amount,0);
-    const rows=list.map(i=>'<tr><td><strong>'+safe(i.id.slice(0,8))+'</strong></td><td>'+person(patient(i.patientId),i.description)+'</td><td>'+date(i.date)+'</td><td><strong>'+money(i.amount)+'</strong></td><td>'+badge(invoiceStatus(i))+(i.amountPaid&&i.status==='Pending'?'<small class="subtle" style="display:block">Balance '+money(i.balance)+'</small>':'')+'</td><td>'+safe(i.method)+'</td><td>'+(i.status==='Pending'?(can('mpesa.request')?'<button class="text-action mpesa-action" data-action="mpesa-pay" data-id="'+i.id+'">'+ic('phone')+'Pay with M-Pesa</button> ':'')+'<button class="text-action muted-action" data-action="invoice-pay" data-id="'+i.id+'">Record payment</button>':'—')+'</td></tr>').join('');
+    const rows=list.map(i=>'<tr><td><strong>'+safe(i.id.slice(0,8))+'</strong></td><td>'+person(patient(i.patientId),i.description)+'</td><td>'+date(i.date)+'</td><td><strong>'+money(i.amount)+'</strong></td><td>'+badge(invoiceStatus(i))+(i.amountPaid&&i.status==='Pending'?'<small class="subtle" style="display:block">Balance '+money(i.balance)+'</small>':'')+'</td><td>'+safe(i.method)+'</td><td>'+(i.status==='Pending'?(can('mpesa.request')?'<button class="text-action mpesa-action" data-action="mpesa-pay" data-id="'+i.id+'">'+ic('phone')+'Pay with M-Pesa</button> ':'')+'<button class="text-action muted-action" data-action="invoice-pay" data-id="'+i.id+'">Record payment</button>'+(i.amountPaid?' <button class="text-action" data-action="receipt" data-id="'+i.id+'">Receipt</button>':''):'<button class="text-action" data-action="receipt" data-id="'+i.id+'">Print receipt</button>')+'</td></tr>').join('');
     return heading('Billing & payments','Create invoices and record payments in facility accounts.',can('billing.write')?'add-invoice':'','Create invoice')+caution()+(integ().mpesa==='stub'?testBanner('M-Pesa','No payment prompts are sent to phones. An administrator can simulate the customer completing the payment.'):'')+'<div class="detail-cards"><div class="info-card"><span>Paid · current result</span><strong>'+money(paid)+'</strong><small>Loaded invoices only</small></div><div class="info-card"><span>Outstanding</span><strong>'+money(due)+'</strong><small>Pending invoices</small></div><div class="info-card"><span>Invoices</span><strong>'+list.length+'</strong><small>Loaded invoice records</small></div></div><section class="panel table-panel">'+panel('Invoices',list.length+' records')+searchBox()+table(['INVOICE','PATIENT / SERVICE','DATE','AMOUNT','STATUS','METHOD','ACTIONS'],rows)+moreButton('invoices')+'</section>'+mpesaPanel();
   }
   function pharmacyPage(){
@@ -666,6 +666,21 @@
     $('#modalRoot').innerHTML='<div class="modal-backdrop"><section class="modal" role="dialog" aria-modal="true"><header class="modal-head"><div><h2>'+safe(title)+'</h2><p>'+safe(sub)+'</p></div></header><div class="modal-body"><form id="pwPrompt"><div class="form-grid">'+field('Current password','current_password','password',{full:true})+'</div><div class="modal-actions"><button class="button" type="button" data-action="modal-close">Cancel</button><button class="button primary" type="submit">'+safe(button)+'</button></div></form></div></section></div>';
     $('#pwPrompt').onsubmit=async e=>{e.preventDefault();try{await onSubmit(new FormData(e.currentTarget).get('current_password'));}catch(ex){err($('#pwPrompt'),ex.message);}};
   }
+  async function printReceipt(id){
+    let r;try{r=await api('/api/invoices/'+id+'/receipt');}catch(ex){toast(ex.message);return;}
+    const when=v=>new Date(v).toLocaleString('en-KE',{dateStyle:'medium',timeStyle:'short'});
+    const line=(k,v)=>'<div class="rc-line"><span>'+safe(k)+'</span><b>'+v+'</b></div>';
+    let root=$('#printRoot');if(!root){root=document.createElement('div');root.id='printRoot';document.body.append(root);}
+    root.innerHTML='<article class="receipt"><header><img src="assets/afyacore-mark.svg" alt=""><div><h1>'+safe(r.facility.name)+'</h1><small>Facility code '+safe(r.facility.code)+'</small></div></header><h2>Payment receipt</h2>'
+      +line('Receipt no.',safe(r.receiptNumber))+line('Date paid',safe(when(r.paidAt)))+line('Patient',safe(r.patient.name)+' · '+safe(r.patient.number))
+      +'<div class="rc-item"><span>'+safe(r.description)+'</span><b>'+money(r.amount)+'</b></div>'
+      +line('Amount paid',money(r.paid))+(r.balance?line('Balance due',money(r.balance)):'')+line('Paid by',safe(r.method||'—'))
+      +(r.mpesaReceipts.length?line('M-Pesa ref.',safe(r.mpesaReceipts.join(', '))):'')
+      +'<footer>Served by '+safe(r.issuedBy)+' · printed '+safe(when(r.printedAt))+'<br>This is a payment receipt, not a KRA eTIMS tax invoice.</footer></article>';
+    document.body.classList.add('printing-receipt');
+    const done=()=>{document.body.classList.remove('printing-receipt');window.removeEventListener('afterprint',done);};
+    window.addEventListener('afterprint',done);window.print();
+  }
   function confirmStaffReset(kind,id){
     const person=db.staff.find(x=>x.id===id);if(!person)return;
     const pw=kind==='password';
@@ -892,6 +907,7 @@
     if(name==='mfa-codes'){passwordPrompt('New recovery codes','Your old recovery codes stop working.','Make new codes',async pw=>{const r=await api('/api/me/mfa/recovery-codes','POST',{current_password:pw});closeModal();renderRecoveryCodes(r.recoveryCodes,false);});return;}
     if(name==='mfa-disable'){passwordPrompt('Turn off two-step sign-in','You will sign in with your password only.','Turn off',async pw=>{await api('/api/me/mfa/disable','POST',{current_password:pw});user.mfa_enabled=false;closeModal();render();toast('Two-step sign-in is off.');});return;}
     if(name==='mfa-policy'){const on=!(db.facility&&db.facility.mfaRequired);try{await api('/api/facility/security','PATCH',{mfa_required:on});await refresh();toast(on?'Two-step sign-in is now required for all staff.':'Two-step sign-in is no longer required.');}catch(ex){toast(ex.message);}return;}
+    if(name==='receipt'){await printReceipt(id);return;}
     if(name==='audit-verify'){const box=$('#auditIntegrity');el.disabled=true;try{const r=await api('/api/audit/verify');box.classList.add(r.ok?'ok':'bad');box.querySelector('span').textContent=r.ok?'Intact: '+r.checked+' sealed events checked, none changed or missing.'+(r.legacyUnchained?' '+r.legacyUnchained+' older events from before sealing was added are not covered.':''):'Problem found: '+r.problem.issue+' Contact AFYACORE support and keep this screen.';}catch(ex){toast(ex.message);}el.disabled=false;return;}
     if(name==='staff-password-reset'){confirmStaffReset('password',id);return;}
     if(name==='staff-mfa-reset'){confirmStaffReset('mfa',id);return;}
