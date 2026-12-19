@@ -28,6 +28,8 @@ For a local Docker sign-in workspace, create an ignored `.env.local` with unique
 
 - Per-facility data scoping in record queries and composite foreign keys for patient relationships
 - Passwords stored as salted PBKDF2-HMAC-SHA256 hashes; new staff accounts must change their initial passwords
+- Two-step sign-in with authenticator apps (TOTP) and single-use recovery codes; a facility can require it for all staff; admins can reset a staff member's password or two-step sign-in
+- Password reset by emailed link (single use, 30 minutes) when SMTP is configured
 - Eight-hour server-side sessions, HttpOnly and SameSite=Strict cookies, CSRF tokens for mutations, and database-backed login throttling
 - Server-enforced role permissions for patient, appointment, clinical, billing, pharmacy, laboratory, reports and staff workflows
 - Patient demographics returned with role-based field minimization
@@ -39,7 +41,7 @@ For a local Docker sign-in workspace, create an ignored `.env.local` with unique
 
 ## Deployment boundary
 
-This is a deployable first release, not a claim of healthcare regulatory certification or readiness for unrestricted live-patient use. Before a facility loads real health data, complete its DPIA and privacy review, confirm applicable approvals, validate workflows with qualified clinicians, review role and retention policies, enable encrypted backups and recovery, arrange independent security testing, and establish incident response and support. The app does not yet provide MFA, patient portal/mobile apps, electronic SHA claim submission or live eligibility checks, medication interaction checks, WhatsApp delivery, FHIR/DICOM exchange, or data migration tools. M-Pesa and SMS need your own provider accounts and keys before they send anything. Clinical content remains the responsibility of qualified professionals.
+This is a deployable first release, not a claim of healthcare regulatory certification or readiness for unrestricted live-patient use. Before a facility loads real health data, complete its DPIA and privacy review, confirm applicable approvals, validate workflows with qualified clinicians, review role and retention policies, turn on the nightly encrypted backups (docs/BACKUPS.md) and practise a restore, arrange independent security testing, and establish incident response and support. The app does not yet provide a patient portal/mobile apps, electronic SHA claim submission or live eligibility checks, medication interaction checks, WhatsApp delivery, FHIR/DICOM exchange, or data migration tools. M-Pesa and SMS need your own provider accounts and keys before they send anything. Clinical content remains the responsibility of qualified professionals.
 
 ## Kenya operations features
 
@@ -75,6 +77,21 @@ A facility administrator can open **Settings → Integrations** to enter the M-P
 ### Waiting-room display
 
 An administrator opens Settings and chooses **Create display link**. Open that link (`/queue-display#t=…`) on the waiting-room screen. The token stays in the URL fragment, is sent only as a request header, and is stored hashed. Creating a new link turns off the old one.
+
+## Tests
+
+The account security tests need a throwaway PostgreSQL database (they drop and recreate its public schema):
+
+```bash
+pip install -r requirements.txt pytest
+TEST_DATABASE_URL=postgresql://postgres:postgres@localhost:5432/afya_test python -m pytest tests -q
+```
+
+GitHub Actions runs them on every push (`.github/workflows/tests.yml`).
+
+## Backups
+
+See [docs/BACKUPS.md](docs/BACKUPS.md): nightly encrypted dumps from GitHub Actions, an automatic restore check, and how to restore.
 
 ## Main files
 
