@@ -286,17 +286,59 @@ def facility_patient(conn, facility_id, patient_id):
     return row
 
 
+def audit_hash(prev_hash, facility_id, seq, event_id, actor_id, action, entity, entity_id, request_id, occurred_at, metadata_json):
+    material = "|".join([prev_hash, str(facility_id), str(seq), str(event_id), str(actor_id or ""), action, entity,
+                         str(entity_id), request_id, occurred_at.astimezone(ZoneInfo("UTC")).strftime("%Y-%m-%dT%H:%M:%S.%fZ"), metadata_json])
+    return hashlib.sha256(material.encode()).hexdigest()
+
+
+def canonical_json(value):
+    return json.dumps(value or {}, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
+
+
 def audit(conn, auth, environ, action, entity, entity_id="", metadata=None):
+    """Append an audit event to the facility's hash chain. Audit rows cannot be updated or deleted (migration 008)."""
     ip = client_ip(environ)
+    facility_id = auth["facility_id"]
+    conn.execute("SELECT pg_advisory_xact_lock(hashtext('audit:' || %s))", (str(facility_id),))
+    last = conn.execute(
+        "SELECT chain_seq,row_hash FROM audit_logs WHERE facility_id=%s AND chain_seq IS NOT NULL ORDER BY chain_seq DESC LIMIT 1",
+        (facility_id,)).fetchone()
+    seq, prev = ((last["chain_seq"] + 1), last["row_hash"]) if last else (1, "")
+    event_id = uuid.uuid4()
+    occurred_at = conn.execute("SELECT clock_timestamp() AS t").fetchone()["t"].replace(microsecond=0)
+    metadata_json = canonical_json(metadata)
+    request_id = environ.get("afya.request_id", "")
+    row_hash = audit_hash(prev, facility_id, seq, event_id, auth["user_id"], action, entity, entity_id, request_id, occurred_at, metadata_json)
     conn.execute(
         """INSERT INTO audit_logs
-           (facility_id,actor_id,action,entity_type,entity_id,request_id,ip_address,metadata)
-           VALUES (%s,%s,%s,%s,%s,%s,%s,%s::jsonb)""",
-        (
-            auth["facility_id"], auth["user_id"], action, entity, str(entity_id),
-            environ.get("afya.request_id", ""), ip, json.dumps(metadata or {}),
-        ),
+           (id,facility_id,actor_id,action,entity_type,entity_id,request_id,ip_address,metadata,occurred_at,chain_seq,prev_hash,row_hash)
+           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s,%s,%s,%s)""",
+        (event_id, facility_id, auth["user_id"], action, entity, str(entity_id), request_id, ip, metadata_json,
+         occurred_at, seq, prev, row_hash),
     )
+
+
+def verify_audit_chain(conn, facility_id):
+    """Recompute the facility's audit hash chain. Returns a summary and the first problem found, if any."""
+    prev, expected_seq, checked, problem = "", 1, 0, None
+    rows = conn.execute(
+        """SELECT id,actor_id,action,entity_type,entity_id,request_id,metadata,occurred_at,chain_seq,prev_hash,row_hash
+           FROM audit_logs WHERE facility_id=%s AND chain_seq IS NOT NULL ORDER BY chain_seq""", (facility_id,))
+    for row in rows:
+        if row["chain_seq"] != expected_seq:
+            problem = {"seq": expected_seq, "issue": "Event number " + str(expected_seq) + " is missing."}
+            break
+        recomputed = audit_hash(prev, facility_id, row["chain_seq"], row["id"], row["actor_id"], row["action"], row["entity_type"],
+                                row["entity_id"], row["request_id"], row["occurred_at"], canonical_json(row["metadata"]))
+        if row["prev_hash"] != prev or not hmac.compare_digest(recomputed, row["row_hash"] or ""):
+            problem = {"seq": row["chain_seq"], "issue": "Event number " + str(row["chain_seq"]) + " was changed after it was recorded.",
+                       "occurredAt": row["occurred_at"].isoformat()}
+            break
+        prev, expected_seq, checked = row["row_hash"], expected_seq + 1, checked + 1
+    legacy = conn.execute("SELECT count(*) AS n FROM audit_logs WHERE facility_id=%s AND chain_seq IS NULL", (facility_id,)).fetchone()["n"]
+    return {"ok": problem is None, "checked": checked, "legacyUnchained": legacy, "problem": problem,
+            "lastHash": prev[:16]}
 
 
 def map_patient(row, full, sha=None):
@@ -2680,6 +2722,12 @@ def endpoint(conn, auth, environ, method, path, data):
         if not data["active"]: conn.execute("UPDATE sessions SET revoked_at=now() WHERE user_id=%s AND revoked_at IS NULL",(row["id"],))
         audit(conn,auth,environ,"user_status_changed","user",row["id"],{"active":data["active"]})
         return {"ok":True}
+
+    if path=="/api/audit/verify" and method=="GET":
+        require_permission(auth,"staff.read")
+        result=verify_audit_chain(conn,facility_id)
+        audit(conn,auth,environ,"audit_chain_verified","facility",facility_id,{"ok":result["ok"],"checked":result["checked"]})
+        return result
 
     if path=="/api/audit" and method=="GET":
         require_permission(auth,"staff.read")
