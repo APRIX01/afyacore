@@ -200,8 +200,8 @@ def get_auth(conn, environ):
         return None
     return conn.execute(
         """SELECT s.id_hash,s.user_id,s.facility_id,s.csrf_token,s.expires_at,
-                  u.email,u.full_name,u.role,u.department,u.is_active,u.must_change_password,u.password_hash,
-                  f.code AS facility_code,f.name AS facility_name
+                  u.email,u.full_name,u.role,u.department,u.is_active,u.must_change_password,u.password_hash,u.totp_enabled_at,
+                  f.code AS facility_code,f.name AS facility_name,f.mfa_required
            FROM sessions s JOIN users u ON u.id=s.user_id
            JOIN facilities f ON f.id=s.facility_id
            WHERE s.id_hash=%s AND s.revoked_at IS NULL AND s.expires_at>now()
@@ -215,6 +215,8 @@ def require_auth(auth):
         raise HttpError(401, "Sign in to continue.")
     if auth["must_change_password"]:
         raise HttpError(403, "Change your temporary password before continuing.")
+    if auth.get("mfa_required") and not auth.get("totp_enabled_at"):
+        raise HttpError(403, "Set up two-step sign-in before continuing.")
 
 
 def require_permission(auth, permission):
@@ -436,6 +438,7 @@ def map_user(row):
         "role": ROLE_LABELS[row["role"]], "role_key": row["role"],
         "department": row["department"], "email": row["email"],
         "status": "Active" if row["is_active"] else "Inactive",
+        "mfa": bool(row.get("totp_enabled_at")),
     }
 
 
@@ -520,7 +523,7 @@ def dataset_page(conn, auth, name, offset=0, limit=100):
                FROM lab_requests WHERE facility_id=%s ORDER BY requested_at DESC""",
             "lab_requests", map_lab),
         "staff": ("staff.read",
-            """SELECT id,full_name,role,department,email,is_active
+            """SELECT id,full_name,role,department,email,is_active,totp_enabled_at
                FROM users WHERE facility_id=%s ORDER BY full_name""",
             "users", map_user),
         "care": ("continuity.read",
@@ -581,8 +584,10 @@ def bootstrap(conn, auth):
         "user": {
             "id": str(auth["user_id"]), "name": auth["full_name"], "email": auth["email"],
             "role": ROLE_LABELS[role], "role_key": role,
+            "mfa_enabled": bool(auth.get("totp_enabled_at")),
         },
-        "facility": {"id": str(facility_id), "code": auth["facility_code"], "name": auth["facility_name"]},
+        "facility": {"id": str(facility_id), "code": auth["facility_code"], "name": auth["facility_name"],
+                     "mfaRequired": bool(auth.get("mfa_required"))},
         "demoContentEnabled": os.environ.get("AFYA_DEMO_CONTENT", "false").lower() == "true",
         "integrations": integration_status(facility_cfg(conn, auth)),
         "permissions": {
@@ -1841,11 +1846,340 @@ def kenya_endpoint(conn, auth, environ, method, path, parts, data):
     return None
 
 
+# ---------- Account security: two-step sign-in, recovery codes and password reset ----------
+TOTP_STEP_SECONDS = 30
+TOTP_ISSUER = "AFYACORE"
+RECOVERY_CODE_COUNT = 10
+RECOVERY_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"
+LOGIN_CHALLENGE_MINUTES = 5
+LOGIN_CHALLENGE_ATTEMPTS = 5
+RESET_TOKEN_MINUTES = 30
+
+
+def totp_code(secret_b32, step):
+    key = base64.b32decode(secret_b32 + "=" * (-len(secret_b32) % 8), casefold=True)
+    digest = hmac.new(key, step.to_bytes(8, "big"), hashlib.sha1).digest()
+    offset = digest[-1] & 15
+    return "%06d" % ((int.from_bytes(digest[offset:offset + 4], "big") & 0x7FFFFFFF) % 1_000_000)
+
+
+def totp_current_step():
+    return int(datetime.now(TZ).timestamp()) // TOTP_STEP_SECONDS
+
+
+def totp_matching_step(secret_b32, code, last_step=0):
+    """Return the time step the code belongs to (allowing one step of clock drift), or None."""
+    code = re.sub(r"\s", "", code or "") if isinstance(code, str) else ""
+    if not re.fullmatch(r"\d{6}", code):
+        return None
+    now = totp_current_step()
+    for step in (now - 1, now, now + 1):
+        if step > last_step and hmac.compare_digest(totp_code(secret_b32, step), code):
+            return step
+    return None
+
+
+def totp_secret_name(user_id):
+    return "TOTP:" + str(user_id)
+
+
+def recovery_code_hash(code):
+    return hash_token("recovery:" + re.sub(r"[^a-z0-9]", "", code.lower()))
+
+
+def new_recovery_codes(conn, user_id):
+    conn.execute("DELETE FROM mfa_recovery_codes WHERE user_id=%s", (user_id,))
+    codes = []
+    for _ in range(RECOVERY_CODE_COUNT):
+        raw = "".join(secrets.choice(RECOVERY_ALPHABET) for _ in range(10))
+        code = raw[:5] + "-" + raw[5:]
+        conn.execute("INSERT INTO mfa_recovery_codes(user_id,code_hash) VALUES(%s,%s)", (user_id, recovery_code_hash(code)))
+        codes.append(code)
+    return codes
+
+
+def otpauth_qr(uri):
+    """An SVG QR code as a data: URI (allowed by the CSP), or "" when segno is not installed."""
+    try:
+        import segno
+    except ImportError:
+        return ""
+    return segno.make(uri, error="m").svg_data_uri(scale=5, border=2, dark="#062845")
+
+
+def generate_temporary_password():
+    temp = secrets.token_urlsafe(18)
+    while not any(ch.isdigit() for ch in temp) or not any(ch.isalpha() for ch in temp):
+        temp = secrets.token_urlsafe(18)
+    return temp
+
+
+def require_pre_csrf(environ):
+    pre_cookie = load_cookie(environ, PRE_CSRF_COOKIE)
+    supplied = environ.get("HTTP_X_CSRF_TOKEN", "")
+    if not pre_cookie or not hmac.compare_digest(pre_cookie, supplied):
+        raise HttpError(403, "Refresh the sign-in page and try again.")
+
+
+def throttle(conn, key, limit, minutes=15):
+    hashed = hashlib.sha256(key.encode()).hexdigest()
+    count = conn.execute("SELECT count(*) AS n FROM login_attempts WHERE attempt_key=%s AND attempted_at>now()-(%s * interval '1 minute')",
+                         (hashed, minutes)).fetchone()["n"]
+    if count >= limit:
+        raise HttpError(429, "Too many attempts. Try again in " + str(minutes) + " minutes.")
+    conn.execute("INSERT INTO login_attempts(attempt_key) VALUES(%s)", (hashed,))
+
+
+def system_audit(conn, facility_id, actor_id, environ, action, entity, entity_id="", metadata=None):
+    audit(conn, {"facility_id": facility_id, "user_id": actor_id}, environ, action, entity, entity_id, metadata)
+
+
+def start_session(conn, user, environ, method="password"):
+    raw = secrets.token_urlsafe(48)
+    csrf = secrets.token_urlsafe(32)
+    conn.execute(
+        "INSERT INTO sessions(id_hash,user_id,facility_id,csrf_token,expires_at) VALUES(%s,%s,%s,%s,now()+(%s * interval '1 hour'))",
+        (hash_token(raw), user["id"], user["facility_id"], csrf, SESSION_HOURS),
+    )
+    system_audit(conn, user["facility_id"], user["id"], environ, "login", "session", hash_token(raw)[:12], {"method": method})
+    auth = conn.execute(
+        """SELECT u.id AS user_id,u.facility_id,u.email,u.full_name,u.role,u.must_change_password,u.totp_enabled_at,
+                  f.code AS facility_code,f.name AS facility_name,f.mfa_required
+           FROM users u JOIN facilities f ON f.id=u.facility_id WHERE u.id=%s""", (user["id"],)).fetchone()
+    headers = [
+        ("Set-Cookie", cookie_header(SESSION_COOKIE, raw, SESSION_HOURS * 3600, True)),
+        ("Set-Cookie", cookie_header(PRE_CSRF_COOKIE, "", 0, False)),
+    ]
+    return 200, {"user": session_user(auth), "csrfToken": csrf}, headers
+
+
+def public_base_url():
+    base = env("AFYA_PUBLIC_URL")
+    if not base and env("AFYA_PUBLIC_DOMAIN"):
+        base = "https://" + env("AFYA_PUBLIC_DOMAIN")
+    if not base and env("VERCEL_PROJECT_PRODUCTION_URL"):
+        base = "https://" + env("VERCEL_PROJECT_PRODUCTION_URL")
+    return base.rstrip("/")
+
+
+def send_email(to, subject, text):
+    """Send a plain-text email. EMAIL_PROVIDER=smtp sends through SMTP_*; anything else is test mode (not sent)."""
+    provider = env("EMAIL_PROVIDER", "stub").lower()
+    if provider != "smtp":
+        LOG.warning("Email to %s not sent: EMAIL_PROVIDER is not smtp (test mode).", to.split("@")[-1])
+        return False
+    import smtplib
+    import ssl
+    from email.message import EmailMessage
+    message = EmailMessage()
+    message["From"] = env("EMAIL_FROM") or env("SMTP_USERNAME")
+    message["To"] = to
+    message["Subject"] = subject
+    message.set_content(text)
+    host, port = env("SMTP_HOST"), int(env("SMTP_PORT", "587") or "587")
+    context = ssl.create_default_context()
+    try:
+        if port == 465:
+            server = smtplib.SMTP_SSL(host, port, context=context, timeout=15)
+        else:
+            server = smtplib.SMTP(host, port, timeout=15)
+            server.starttls(context=context)
+        with server:
+            if env("SMTP_USERNAME"):
+                server.login(env("SMTP_USERNAME"), env("SMTP_PASSWORD"))
+            server.send_message(message)
+        return True
+    except (OSError, smtplib.SMTPException):
+        LOG.exception("Email could not be sent.")
+        return False
+
+
+def public_account_endpoint(conn, environ, method, path, data):
+    """Sign-in steps that run before a session exists. Returns None when the path is not one of them."""
+    remote = client_ip(environ) or ""
+    if path == "/api/login/mfa" and method == "POST":
+        require_pre_csrf(environ)
+        challenge = data.get("challenge")
+        if not isinstance(challenge, str) or not 20 <= len(challenge) <= 120:
+            raise HttpError(401, "Your sign-in step expired. Sign in again.")
+        row = conn.execute(
+            """UPDATE login_challenges SET attempts=attempts+1 WHERE id_hash=%s AND expires_at>now()
+               RETURNING user_id,facility_id,attempts""", (hash_token("mfa:" + challenge),)).fetchone()
+        if not row or row["attempts"] > LOGIN_CHALLENGE_ATTEMPTS:
+            raise HttpError(401, "Your sign-in step expired. Sign in again.")
+        user = conn.execute(
+            """SELECT u.* FROM users u WHERE u.id=%s AND u.facility_id=%s AND u.is_active AND u.totp_enabled_at IS NOT NULL""",
+            (row["user_id"], row["facility_id"])).fetchone()
+        if not user:
+            raise HttpError(401, "Your sign-in step expired. Sign in again.")
+        code = data.get("code") if isinstance(data.get("code"), str) else ""
+        used = None
+        secret = decrypt_secret(user["facility_id"], totp_secret_name(user["id"]), user["totp_secret"] or "")
+        step = totp_matching_step(secret, code, user["totp_last_step"]) if secret else None
+        if step is not None and conn.execute(
+                "UPDATE users SET totp_last_step=%s WHERE id=%s AND totp_last_step<%s RETURNING 1", (step, user["id"], step)).fetchone():
+            used = "totp"
+        elif re.fullmatch(r"[A-Za-z0-9]{5}-?[A-Za-z0-9]{5}", code.strip()) and conn.execute(
+                "UPDATE mfa_recovery_codes SET used_at=now() WHERE user_id=%s AND code_hash=%s AND used_at IS NULL RETURNING 1",
+                (user["id"], recovery_code_hash(code.strip()))).fetchone():
+            used = "recovery_code"
+        if not used:
+            left = LOGIN_CHALLENGE_ATTEMPTS - row["attempts"]
+            return 400, {"error": "That code is not correct." + (" " + str(left) + " tries left." if left > 0 else " Sign in again."), "mfaRetry": left > 0}, []
+        conn.execute("DELETE FROM login_challenges WHERE id_hash=%s OR expires_at<now()", (hash_token("mfa:" + challenge),))
+        return start_session(conn, user, environ, "password+" + used)
+
+    if path == "/api/password/forgot" and method == "POST":
+        require_pre_csrf(environ)
+        throttle(conn, "forgot-ip|" + remote, 10)
+        facility_code = required_text(data, "facility_code", "Facility code", 40).upper()
+        email = valid_email(required_text(data, "email", "Email", 254))
+        throttle(conn, "forgot|" + facility_code + "|" + email, 3, 60)
+        user = conn.execute(
+            """SELECT u.id,u.facility_id,u.email,u.full_name,f.name AS facility_name FROM users u JOIN facilities f ON f.id=u.facility_id
+               WHERE f.code=%s AND u.email=%s AND u.is_active""", (facility_code, email)).fetchone()
+        reply = {"ok": True, "message": "If that account exists, a reset link is on its way. It works for 30 minutes."}
+        if not user:
+            return reply
+        base = public_base_url()
+        if not base:
+            LOG.error("Password reset requested but AFYA_PUBLIC_URL is not set, so no link can be built.")
+            return reply
+        raw = secrets.token_urlsafe(32)
+        conn.execute("UPDATE password_reset_tokens SET used_at=now() WHERE user_id=%s AND used_at IS NULL", (user["id"],))
+        conn.execute("INSERT INTO password_reset_tokens(id_hash,user_id,facility_id,expires_at) VALUES(%s,%s,%s,now()+(%s * interval '1 minute'))",
+                     (hash_token("reset:" + raw), user["id"], user["facility_id"], RESET_TOKEN_MINUTES))
+        link = base + "/#reset=" + raw
+        sent = send_email(user["email"], "Reset your AFYACORE password",
+                          "Hello " + user["full_name"] + ",\n\n"
+                          "Someone asked to reset the password for your AFYACORE account at " + user["facility_name"] + ".\n\n"
+                          "Open this link within 30 minutes to choose a new password:\n" + link + "\n\n"
+                          "If you did not ask for this, ignore this email; your password stays the same.\n")
+        if env("AFYA_EMAIL_LOG_LINKS").lower() == "true" and not sent:
+            LOG.warning("Test mode password reset link: %s", link)
+        system_audit(conn, user["facility_id"], user["id"], environ, "password_reset_requested", "user", user["id"], {"email_sent": sent})
+        return reply
+
+    if path == "/api/password/reset" and method == "POST":
+        require_pre_csrf(environ)
+        throttle(conn, "reset-ip|" + remote, 10)
+        token = data.get("token")
+        if not isinstance(token, str) or not 20 <= len(token) <= 120:
+            raise HttpError(400, "This reset link is not valid. Ask for a new one.")
+        row = conn.execute(
+            """SELECT t.id_hash,t.user_id,t.facility_id FROM password_reset_tokens t JOIN users u ON u.id=t.user_id
+               WHERE t.id_hash=%s AND t.used_at IS NULL AND t.expires_at>now() AND u.is_active FOR UPDATE OF t""",
+            (hash_token("reset:" + token),)).fetchone()
+        if not row:
+            raise HttpError(400, "This reset link has expired or was already used. Ask for a new one.")
+        new = data.get("new_password")
+        validate_password(new)
+        conn.execute("UPDATE password_reset_tokens SET used_at=now() WHERE id_hash=%s", (row["id_hash"],))
+        conn.execute("UPDATE users SET password_hash=%s,must_change_password=FALSE WHERE id=%s", (password_hash(new), row["user_id"]))
+        conn.execute("UPDATE sessions SET revoked_at=now() WHERE user_id=%s AND revoked_at IS NULL", (row["user_id"],))
+        system_audit(conn, row["facility_id"], row["user_id"], environ, "password_reset_completed", "user", row["user_id"])
+        return {"ok": True}
+    return None
+
+
+def account_security_endpoint(conn, auth, environ, method, path, parts, data):
+    """Two-step sign-in and staff account resets. Returns None when the path is not one of them."""
+    facility_id = auth["facility_id"]
+
+    if path == "/api/me/security" and method == "GET":
+        left = conn.execute("SELECT count(*) AS n FROM mfa_recovery_codes WHERE user_id=%s AND used_at IS NULL", (auth["user_id"],)).fetchone()["n"]
+        return {"mfaEnabled": bool(auth["totp_enabled_at"]), "mfaRequired": bool(auth["mfa_required"]),
+                "enabledAt": auth["totp_enabled_at"].isoformat() if auth["totp_enabled_at"] else "", "recoveryCodesLeft": left}
+
+    if path == "/api/me/mfa/setup" and method == "POST":
+        if auth["must_change_password"]:
+            raise HttpError(403, "Change your temporary password before continuing.")
+        if auth["totp_enabled_at"]:
+            raise HttpError(409, "Two-step sign-in is already on for this account.")
+        secret = base64.b32encode(secrets.token_bytes(20)).decode().rstrip("=")
+        conn.execute("UPDATE users SET totp_pending_secret=%s WHERE id=%s AND facility_id=%s",
+                     (encrypt_secret(facility_id, totp_secret_name(auth["user_id"]), secret), auth["user_id"], facility_id))
+        label = urllib.parse.quote(TOTP_ISSUER + " (" + auth["facility_code"] + "):" + auth["email"])
+        uri = "otpauth://totp/" + label + "?secret=" + secret + "&issuer=" + TOTP_ISSUER + "&algorithm=SHA1&digits=6&period=30"
+        return {"secret": " ".join(secret[i:i + 4] for i in range(0, len(secret), 4)), "uri": uri, "qr": otpauth_qr(uri)}
+
+    if path == "/api/me/mfa/enable" and method == "POST":
+        if auth["must_change_password"]:
+            raise HttpError(403, "Change your temporary password before continuing.")
+        row = conn.execute("SELECT totp_pending_secret FROM users WHERE id=%s AND facility_id=%s FOR UPDATE", (auth["user_id"], facility_id)).fetchone()
+        secret = decrypt_secret(facility_id, totp_secret_name(auth["user_id"]), row["totp_pending_secret"] or "") if row else None
+        if not secret:
+            raise HttpError(409, "Start the setup again to get a new key.")
+        step = totp_matching_step(secret, data.get("code"))
+        if step is None:
+            raise HttpError(400, "That code is not correct. Check the time on your phone and try the newest code.")
+        conn.execute("""UPDATE users SET totp_secret=totp_pending_secret,totp_pending_secret=NULL,totp_enabled_at=now(),totp_last_step=%s
+                        WHERE id=%s AND facility_id=%s""", (step, auth["user_id"], facility_id))
+        codes = new_recovery_codes(conn, auth["user_id"])
+        conn.execute("UPDATE sessions SET revoked_at=now() WHERE user_id=%s AND id_hash<>%s AND revoked_at IS NULL", (auth["user_id"], auth["id_hash"]))
+        audit(conn, auth, environ, "mfa_enabled", "user", auth["user_id"])
+        return {"ok": True, "recoveryCodes": codes}
+
+    if path in ("/api/me/mfa/disable", "/api/me/mfa/recovery-codes") and method == "POST":
+        require_auth(auth)
+        if not auth["totp_enabled_at"]:
+            raise HttpError(409, "Two-step sign-in is not on for this account.")
+        password = data.get("current_password")
+        if not isinstance(password, str) or not password_matches(password, auth["password_hash"]):
+            raise HttpError(400, "Current password is incorrect.")
+        if path.endswith("recovery-codes"):
+            codes = new_recovery_codes(conn, auth["user_id"])
+            audit(conn, auth, environ, "mfa_recovery_codes_regenerated", "user", auth["user_id"])
+            return {"ok": True, "recoveryCodes": codes}
+        if auth["mfa_required"]:
+            raise HttpError(409, "Your facility requires two-step sign-in, so it cannot be turned off.")
+        conn.execute("""UPDATE users SET totp_secret=NULL,totp_pending_secret=NULL,totp_enabled_at=NULL,totp_last_step=0
+                        WHERE id=%s AND facility_id=%s""", (auth["user_id"], facility_id))
+        conn.execute("DELETE FROM mfa_recovery_codes WHERE user_id=%s", (auth["user_id"],))
+        audit(conn, auth, environ, "mfa_disabled", "user", auth["user_id"])
+        return {"ok": True}
+
+    if path == "/api/facility/security" and method == "PATCH":
+        require_permission(auth, "settings.write")
+        required = data.get("mfa_required")
+        if not isinstance(required, bool):
+            raise HttpError(400, "Say whether two-step sign-in is required.")
+        if required and not auth["totp_enabled_at"]:
+            raise HttpError(409, "Turn on two-step sign-in for your own account first.")
+        conn.execute("UPDATE facilities SET mfa_required=%s WHERE id=%s", (required, facility_id))
+        audit(conn, auth, environ, "facility_mfa_policy_changed", "facility", facility_id, {"mfa_required": required})
+        return {"ok": True, "mfaRequired": required}
+
+    if len(parts) == 4 and parts[:2] == ["api", "users"] and parts[3] in ("password-reset", "mfa-reset") and method == "POST":
+        require_permission(auth, "staff.write")
+        row = conn.execute("SELECT id,email,is_active FROM users WHERE facility_id=%s AND id=%s FOR UPDATE", (facility_id, parts[2])).fetchone()
+        if not row:
+            raise HttpError(404, "Staff account not found.")
+        if row["id"] == auth["user_id"]:
+            raise HttpError(409, "Use Settings to change your own sign-in details.")
+        conn.execute("UPDATE sessions SET revoked_at=now() WHERE user_id=%s AND revoked_at IS NULL", (row["id"],))
+        if parts[3] == "password-reset":
+            temp = generate_temporary_password()
+            conn.execute("UPDATE users SET password_hash=%s,must_change_password=TRUE WHERE id=%s", (password_hash(temp), row["id"]))
+            conn.execute("UPDATE password_reset_tokens SET used_at=now() WHERE user_id=%s AND used_at IS NULL", (row["id"],))
+            audit(conn, auth, environ, "staff_password_reset", "user", row["id"])
+            return {"ok": True, "email": row["email"], "temporary_password": temp}
+        conn.execute("""UPDATE users SET totp_secret=NULL,totp_pending_secret=NULL,totp_enabled_at=NULL,totp_last_step=0 WHERE id=%s""", (row["id"],))
+        conn.execute("DELETE FROM mfa_recovery_codes WHERE user_id=%s", (row["id"],))
+        audit(conn, auth, environ, "staff_mfa_reset", "user", row["id"])
+        return {"ok": True, "email": row["email"]}
+    return None
+
+
 def endpoint(conn, auth, environ, method, path, data):
     if not auth:
         raise HttpError(401, "Sign in to continue.")
     facility_id = auth["facility_id"]
     parts = [x for x in path.split("/") if x]
+
+    handled = account_security_endpoint(conn, auth, environ, method, path, parts, data)
+    if handled is not None:
+        return handled
 
     handled = kenya_endpoint(conn, auth, environ, method, path, parts, data)
     if handled is not None:
@@ -2357,7 +2691,6 @@ def endpoint(conn, auth, environ, method, path, data):
         return {"audit":[{"id":str(r["id"]),"actor_id":str(r["actor_id"] or ""),"action":r["action"],"entity_type":r["entity_type"],"entity_id":r["entity_id"],"request_id":r["request_id"],"metadata":r["metadata"],"occurred_at":r["occurred_at"].isoformat()} for r in rows]}
 
     if path=="/api/logout" and method=="POST":
-        require_auth(auth)
         conn.execute("UPDATE sessions SET revoked_at=now() WHERE id_hash=%s",(auth["id_hash"],))
         audit(conn,auth,environ,"logout","session",auth["id_hash"][:12])
         return {"ok":True},200,[( "Set-Cookie",cookie_header(SESSION_COOKIE,"",0,True))]
@@ -2371,6 +2704,8 @@ def session_user(auth):
         "role":ROLE_LABELS[auth["role"]],"role_key":auth["role"],
         "facility":{"code":auth["facility_code"],"name":auth["facility_name"]},
         "must_change_password":auth["must_change_password"],
+        "mfa_enabled":bool(auth.get("totp_enabled_at")),
+        "must_setup_mfa":bool(auth.get("mfa_required") and not auth.get("totp_enabled_at")),
     }
 
 
@@ -2428,28 +2763,22 @@ def handle_api(environ):
                 ).fetchone()
                 if not user or not user["is_active"] or not password_matches(password,user["password_hash"]):
                     return 401,{"error":"Facility, email or password is incorrect."},[]
-                raw=secrets.token_urlsafe(48)
-                csrf=secrets.token_urlsafe(32)
-                conn.execute(
-                    "INSERT INTO sessions(id_hash,user_id,facility_id,csrf_token,expires_at) VALUES(%s,%s,%s,%s,now()+(%s * interval '1 hour'))",
-                    (hash_token(raw),user["id"],user["facility_id"],csrf,SESSION_HOURS),
-                )
                 conn.execute("DELETE FROM login_attempts WHERE attempt_key=%s",(key,))
-                auth={"facility_id":user["facility_id"],"user_id":user["id"]}
-                conn.execute(
-                    "INSERT INTO audit_logs(facility_id,actor_id,action,entity_type,entity_id,ip_address) VALUES(%s,%s,'login','session',%s,%s::inet)",
-                    (user["facility_id"],user["id"],hash_token(raw)[:12],remote or None),
-                )
-                user["csrf_token"]=csrf
-                headers=[
-                    ("Set-Cookie",cookie_header(SESSION_COOKIE,raw,SESSION_HOURS*3600,True)),
-                    ("Set-Cookie",cookie_header(PRE_CSRF_COOKIE,"",0,False)),
-                ]
-                return 200,{"user":session_user(user),"csrfToken":csrf},headers
+                if user["totp_enabled_at"]:
+                    challenge=secrets.token_urlsafe(32)
+                    conn.execute("DELETE FROM login_challenges WHERE expires_at<now() OR user_id=%s",(user["id"],))
+                    conn.execute("INSERT INTO login_challenges(id_hash,user_id,facility_id,expires_at) VALUES(%s,%s,%s,now()+(%s * interval '1 minute'))",
+                                 (hash_token("mfa:"+challenge),user["id"],user["facility_id"],LOGIN_CHALLENGE_MINUTES))
+                    return 200,{"mfa_required":True,"challenge":challenge},[]
+                return start_session(conn,user,environ)
+
+            handled=public_account_endpoint(conn,environ,method,path,data)
+            if handled is not None:
+                return handled if isinstance(handled,tuple) else (200,handled,[])
 
             auth=get_auth(conn,environ)
             if method in ("POST","PUT","PATCH","DELETE") and path!="/api/login":
-                if path=="/api/me/password":
+                if path in ("/api/me/password","/api/me/mfa/setup","/api/me/mfa/enable","/api/logout"):
                     if not auth: raise HttpError(401,"Sign in to continue.")
                 else:
                     require_auth(auth)

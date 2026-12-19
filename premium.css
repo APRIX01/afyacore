@@ -568,3 +568,12 @@ html[data-theme=dark] .mode-pill.stub{color:#ffcf7a}
 .settings-section .link-button{padding:0 2px}
 @media(max-width:600px){.integ-card header{flex-direction:column}.integ-actions{flex-direction:column-reverse}.integ-actions .button{width:100%}}
 .integ-card .form-grid{align-items:start}
+
+/* Two-step sign-in setup and recovery codes */
+.mfa-setup{display:grid;gap:12px;justify-items:center;margin:6px 0 14px}
+.mfa-qr{width:220px;height:220px;border-radius:12px;background:#fff;padding:6px;border:1px solid var(--p-line)}
+.mfa-setup .credential-panel{width:100%;display:grid;gap:4px;text-align:center}
+.mfa-setup .credential-panel span,.credential-panel>span:first-child{font-family:inherit;font-size:11px;color:var(--p-muted);letter-spacing:.04em}
+.mfa-codes{display:grid;grid-template-columns:repeat(2,1fr);gap:8px 16px;text-align:center;font-size:15px;margin:8px 0 16px}
+.mfa-codes span{color:var(--p-text,inherit) !important;font-size:15px !important}
+.auth-forgot a{color:#087fc2;font-weight:600}
