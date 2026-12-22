@@ -38,7 +38,7 @@ Never restore over the live database. Restore into a fresh one, check it, then p
 
 1. Download the `.dump.gpg` file (from the Actions run's artifacts or your bucket).
 2. Create an empty database: in Neon, create a new branch or database; locally, `createdb afya_restore`.
-3. Run, with PostgreSQL 17 client tools and gpg installed:
+3. Run, with PostgreSQL 18 client tools (match or exceed the server version; the live Neon database runs 18) and gpg installed:
 
    ```bash
    RESTORE_DATABASE_URL='postgresql://...' BACKUP_PASSPHRASE='...' scripts/restore_db.sh afyacore-YYYYMMDDTHHMMZ.dump.gpg

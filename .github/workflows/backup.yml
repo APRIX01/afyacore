@@ -18,7 +18,7 @@ jobs:
     timeout-minutes: 30
     services:
       restore-check:
-        image: postgres:17
+        image: postgres:18
         env:
           POSTGRES_PASSWORD: restore-check
         ports: ["5432:5432"]
@@ -27,13 +27,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install PostgreSQL 17 client
+      - name: Install PostgreSQL 18 client
         run: |
           sudo install -d /usr/share/postgresql-common/pgdg
           sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
           echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
           sudo apt-get update -qq
-          sudo apt-get install -y -qq postgresql-client-17
+          sudo apt-get install -y -qq postgresql-client-18
 
       - name: Dump and encrypt
         id: dump
@@ -46,7 +46,7 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.BACKUP_S3_SECRET_ACCESS_KEY }}
           AWS_DEFAULT_REGION: auto
         run: |
-          export PATH="/usr/lib/postgresql/17/bin:$PATH"
+          export PATH="/usr/lib/postgresql/18/bin:$PATH"
           file="$(scripts/backup_db.sh | tail -1)"
           echo "file=$file" >> "$GITHUB_OUTPUT"
 
@@ -55,7 +55,7 @@ jobs:
           RESTORE_DATABASE_URL: postgresql://postgres:restore-check@localhost:5432/postgres
           BACKUP_PASSPHRASE: ${{ secrets.BACKUP_PASSPHRASE }}
         run: |
-          export PATH="/usr/lib/postgresql/17/bin:$PATH"
+          export PATH="/usr/lib/postgresql/18/bin:$PATH"
           scripts/restore_db.sh "${{ steps.dump.outputs.file }}"
 
       # Encrypted copy kept by GitHub for 30 days, as a fallback when no S3 bucket is set.
